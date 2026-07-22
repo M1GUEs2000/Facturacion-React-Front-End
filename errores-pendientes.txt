@@ -1,0 +1,123 @@
+ERRORES Y MEJORAS PENDIENTES — Sistema de Facturación Electrónica
+==================================================================
+Última actualización: 2026-04-14
+
+Los ítems marcados con [CRITICO] pueden causar pérdida de datos o inconsistencia
+en producción. Los demás son mejoras de robustez y experiencia.
+
+
+----------------------------------------------------------------------
+[CRITICO] 1. Inconsistencia de datos si falla escritura de archivos
+----------------------------------------------------------------------
+Dónde:   Backend — LogicaNegocios/Procesos/ProcesosFacturacion.cs
+Qué:     Si el proceso falla DESPUÉS de insertar en BD (FACTURACION)
+         pero ANTES de generar el XML o el PDF, el registro queda en
+         la tabla sin documento asociado.
+         Carpetas afectadas: FACTURACION_{EMPRESA}/FACTURAS/XML/,
+         XMLFIRMADOS/, PDF/, PDFPREVIEW/
+Solución: Verificar que las carpetas existen antes de iniciar el proceso.
+         Si falla la escritura, hacer rollback del INSERT o mover el
+         registro a FACTURAS_PENDIENTES de inmediato con estado de error.
+
+
+----------------------------------------------------------------------
+[CRITICO] 2. Error de firma P12 sin mensaje claro al usuario
+----------------------------------------------------------------------
+Dónde:   Backend — Firmador / FirmadorXML
+Qué:     Si el certificado P12 está vencido, la ruta no existe, o la
+         contraseña es incorrecta, la excepción del firmador puede no
+         llegar al frontend con un mensaje útil. El usuario ve un error
+         genérico sin saber si es el certificado, la ruta, o la clave.
+Solución: Capturar específicamente las excepciones del firmador y mapear
+         a mensajes claros: "Certificado vencido", "Archivo P12 no
+         encontrado en [ruta]", "Contraseña de certificado incorrecta".
+
+
+----------------------------------------------------------------------
+3. Timeout en fetchApi — requests que cuelgan indefinidamente
+----------------------------------------------------------------------
+Dónde:   Frontend — src/api/http.ts
+Qué:     Si el SRI no responde o el servidor tarda demasiado, el request
+         no tiene límite de tiempo. El loader de proceso nunca se cierra
+         y el usuario no puede hacer nada.
+Solución: Agregar AbortController con timeout (ej. 60 segundos para
+         procesos normales, 120 para procesos SRI):
+
+         const controller = new AbortController()
+         const timeoutId = setTimeout(() => controller.abort(), 60000)
+         const response = await fetch(url, { ...options, signal: controller.signal })
+         clearTimeout(timeoutId)
+
+         Capturar AbortError y mostrar: "El proceso tardó demasiado.
+         Verifique en Documentos si el comprobante fue generado."
+
+
+----------------------------------------------------------------------
+4. Respuesta parcial del SRI sin detalle en el frontend
+----------------------------------------------------------------------
+Dónde:   Backend — FacturacionElectronicaNet / ProcesosFacturacion.cs
+         Frontend — helpers/helperEstadoDocumento.ts
+Qué:     Cuando el SRI rechaza un comprobante, devuelve un XML con
+         campos <mensaje> e <informacionAdicional> que contienen el
+         motivo exacto del rechazo. Si el parseo de ese XML falla o
+         el campo llega vacío, el frontend muestra un error genérico
+         y el usuario no sabe por qué el SRI rechazó el documento.
+Solución: Asegurar que el backend siempre extrae y reenvía el mensaje
+         exacto del SRI en RespuestaGeneral.mensaje. Verificar que
+         helperEstadoDocumento.ts lo muestra completo sin truncar.
+
+
+----------------------------------------------------------------------
+5. FACTURAS_PENDIENTES sin alerta de intentos excesivos
+----------------------------------------------------------------------
+Dónde:   Frontend — src/modulos/Documentos/DocumentosPage.tsx
+         Backend — tabla FACTURAS_PENDIENTES (campo INTENTOS)
+Qué:     El campo INTENTOS existe en BD pero el frontend no alerta
+         cuando un documento lleva muchos intentos fallidos. El usuario
+         puede seguir reintentando sin saber que hay un problema
+         estructural (RUC inválido, secuencial duplicado, etc.).
+Solución: En TablaDocumentos, resaltar visualmente (color rojo/naranja)
+         las filas donde INTENTOS >= 3 y mostrar tooltip con el conteo.
+         Considerar un límite máximo de reintentos automáticos en el backend.
+
+
+----------------------------------------------------------------------
+6. Sin manejo de doble click en botones de proceso
+----------------------------------------------------------------------
+Dónde:   Frontend — DocumentosPage, NotasCreditoPage, RetencionesPage
+Qué:     Aunque el botón se deshabilita con `disabled`, existe una
+         ventana de tiempo entre el click y el re-render con disabled=true
+         donde un click rápido puede enviar dos requests.
+Solución: Agregar un ref de "en proceso" que se setea de forma síncrona
+         antes del await, independiente del estado de React:
+
+         const procesandoRef = useRef(false)
+         if (procesandoRef.current) return
+         procesandoRef.current = true
+         try { await proceso() } finally { procesandoRef.current = false }
+
+
+----------------------------------------------------------------------
+7. Límite de facturas en cola sin feedback al usuario
+----------------------------------------------------------------------
+Dónde:   Frontend — src/modulos/Facturas/useFacturaQueue.ts
+Qué:     La cola no tiene límite de tamaño. Si el usuario encola muchas
+         facturas y el servidor cae a mitad del proceso, las facturas
+         en memoria se pierden al recargar la página.
+Solución: Persistir la cola en localStorage para recuperarla al recargar.
+         Alternativamente, limitar la cola a N facturas y avisar al
+         usuario cuando está llena.
+
+
+----------------------------------------------------------------------
+RESUELTO (referencia)
+----------------------------------------------------------------------
+[OK] IP obligatoria en DocumentosPage — validación eliminada del frontend
+     (fetchApi siempre inyecta Ip via ipify)
+[OK] Cola sin notificación de fallo — onError callback en useFacturaQueue
+[OK] Sesión expirada sin redirección — evento session-expired en fetchApi
+     + listener en AppRouter + StorageEvent para cierre entre pestañas
+[OK] Loader aparecía antes de confirmación de ambiente — onStart callback
+     en hooks de proceso
+[OK] PDF preview 404 — GetFacturacionPaths() ahora recibe empresa
+[OK] Error 400 mostraba mensaje genérico — fetchApi lee errorData.mensaje
